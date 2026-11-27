@@ -105,6 +105,18 @@ except ValueError:
 
 MAX_MARGIN_UTILIZATION = float(os.getenv("MAX_MARGIN_UTILIZATION", "0.8"))
 
+# STRATEGY.md п.16 (найдено 2026-10-15, внедрено 2026-11-27): минимальный
+# расчётный объём в лотах, ниже которого вход отменяется, а не округляется
+# вверх до 1 лота. Раньше `max(1, int(qty_float))` молча брал 1 лот даже
+# при qty_float~0.03-0.10 — реальный риск получался в 10-30 раз больше
+# задуманного (AKZ6 ×3.23, ANZ6 ×10.5, BRZ6 ×27 — и худшая, и лучшая
+# сделка ноября 2026 оказались именно такими "вынужденными" 1-лотовыми
+# ставками, а не честным результатом стратегии). Порог 0.5 — максимум,
+# который мы готовы терпеть, это даёт не более чем 2x переоценку риска
+# (qty_float в [0.5, 1.0) всё ещё округляется вверх до 1 лота), а не
+# неограниченную.
+MIN_QTY_FLOAT_TO_ENTER = float(os.getenv("MIN_QTY_FLOAT_TO_ENTER", "0.5"))
+
 # STRATEGY.md п.2: авто-выбор market/limit по отклонению цены от сигнала.
 # Полный порог — тот же, что уже используется postprocess_candidates.py для
 # отсева протухших сигналов; порог для "бить рынком" — вдвое строже по умолчанию.
@@ -826,6 +838,20 @@ def calc_quantity_from_risk(
     # Сколько рублей теряем на 1 лот до стопа
     rub_per_lot = R * rub_per_point
     qty_float = risk_rub / rub_per_lot
+
+    if qty_float < MIN_QTY_FLOAT_TO_ENTER:
+        overshoot = (1.0 / qty_float) if qty_float > 0 else float("inf")
+        logger.error(
+            "Расчётный объём слишком мал (qty≈%.3f лота, порог %.2f) — 1 лот дал бы "
+            "реальный риск %.2f₽ вместо задуманных %.2f₽ (переоценка ×%.1f) — вход отменён",
+            qty_float,
+            MIN_QTY_FLOAT_TO_ENTER,
+            rub_per_lot,
+            risk_rub,
+            overshoot,
+        )
+        return 0
+
     qty = max(1, int(qty_float))
 
     logger.info(
@@ -1034,8 +1060,11 @@ def main() -> None:
                 available_margin_headroom=available_margin_headroom,
             )
             if quantity == 0:
+                # Точная причина (недостаточно ГО, или qty_float ниже
+                # MIN_QTY_FLOAT_TO_ENTER) уже залогирована внутри
+                # calc_quantity_from_risk — здесь просто общая остановка.
                 logger.error(
-                    "%s: ГО не позволяет открыть позицию (см. лог выше) — вход отменён", ticker
+                    "%s: объём от риска равен 0 (см. причину в логе выше) — вход отменён", ticker
                 )
                 write_rejected_order(
                     ticker=ticker,
@@ -1045,7 +1074,7 @@ def main() -> None:
                     stop_price=stop_price,
                     target_price=target_price,
                     risk_pct=RISK_PER_TRADE * 100,
-                    reason="insufficient_go",
+                    reason="qty_zero",
                 )
                 sys.exit(1)
 

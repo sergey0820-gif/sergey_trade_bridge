@@ -203,6 +203,45 @@ def test_12_futures_invalid_mpi_failsafe():
     print("OK 12: min_price_increment<=0 — fail-safe откат на instrument.lot, не деление на ноль")
 
 
+# ---------------------------------------------------------------------------
+# Часть 4: MIN_QTY_FLOAT_TO_ENTER — найдено 2026-10-15, внедрено 2026-11-27
+# (AKZ6 ×3.23, ANZ6 ×10.5, BRZ6 ×27 — худшая и лучшая сделки ноября 2026
+# были вынужденными 1-лотовыми ставками, а не честным результатом стратегии)
+# ---------------------------------------------------------------------------
+
+def test_13_qty_too_small_rejects_entry():
+    """Реальные случаи ANZ6 (qty_float~0.10) и BRZ6 (qty_float~0.04-0.05) —
+    оба ниже порога 0.5, вход должен отмениться (qty=0), а не взять 1 лот
+    с переоценкой риска в 10-27 раз."""
+    # ANZ6 2026-11-24: capital=29220.93 risk=0.003 R=112.1786 rub_per_point=8.21488 => qty≈0.10
+    qty_anz6 = calc_quantity_from_risk(
+        entry=2842.0, stop_price=2954.1786, rub_per_point=8.21488,
+        capital=29220.93, risk_per_trade=0.003,
+    )
+    assert qty_anz6 == 0, f"ANZ6: ожидали отмену входа (0), получили {qty_anz6}"
+
+    # BRZ6 2026-11-04: capital=28285.43 risk=0.003 R=2.8286 rub_per_point=816.699 => qty≈0.04
+    qty_brz6 = calc_quantity_from_risk(
+        entry=101.05, stop_price=103.8786, rub_per_point=816.699,
+        capital=28285.43, risk_per_trade=0.003,
+    )
+    assert qty_brz6 == 0, f"BRZ6: ожидали отмену входа (0), получили {qty_brz6}"
+    print("OK 13: ANZ6/BRZ6 (qty_float ниже 0.5) — вход отменён (0), не принудительный 1 лот")
+
+
+def test_14_qty_just_above_threshold_still_rounds_up():
+    """qty_float в [0.5, 1.0) — граничный случай, всё ещё округляется ВВЕРХ
+    до 1 лота (осознанно допустимая переоценка риска максимум ×2, не
+    отменяем вход на пустом месте)."""
+    # подобрано так, чтобы qty_float == 0.6: risk_rub=36, rub_per_lot=60 => 0.6
+    qty = calc_quantity_from_risk(
+        entry=100.0, stop_price=94.0, rub_per_point=10.0,
+        capital=1000.0, risk_per_trade=0.036,
+    )
+    assert qty == 1, f"qty_float=0.6 (выше порога 0.5) должен округлиться вверх до 1, получили {qty}"
+    print("OK 14: qty_float=0.6 (в [0.5,1.0)) — всё ещё округляется до 1 лота (допустимая переоценка ≤2x)")
+
+
 if __name__ == "__main__":
     test_1_regression_shares_unchanged()
     test_2_futures_go_sufficient_no_change()
@@ -216,4 +255,6 @@ if __name__ == "__main__":
     test_10_share_uses_lot_ignores_mpi_fields()
     test_11_futures_real_cases_gazpf_ccg7()
     test_12_futures_invalid_mpi_failsafe()
-    print("\nВСЕ ТЕСТЫ ПРОЙДЕНЫ (12/12)")
+    test_13_qty_too_small_rejects_entry()
+    test_14_qty_just_above_threshold_still_rounds_up()
+    print("\nВСЕ ТЕСТЫ ПРОЙДЕНЫ (14/14)")
