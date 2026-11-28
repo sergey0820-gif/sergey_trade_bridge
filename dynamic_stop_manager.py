@@ -35,6 +35,22 @@ dynamic_stop_manager.py
    min_volume_ratio=2.5): портфельный CAGR +996% против +831% без этой
    защиты, устойчиво на обеих независимых половинах периода — см.
    STRATEGY.md, "Открытые вопросы" п.9.
+5. Выход по слому структуры (STRUCTURE_EXIT_ENABLED=1) — АЛЬТЕРНАТИВА
+   пунктам 2-4 выше, а не дополнение: когда включена, трейлинг (п.2) и
+   give-back (п.4) полностью ОТКЛЮЧАЮТСЯ для всех позиций (даже если их
+   собственные флаги стоят в 1) — исходный SL не двигается вовсе, кроме
+   самого выхода по слому. Механика: после того как позиция хоть раз
+   дошла до STRUCTURE_EXIT_ACTIVATE_R (по умолчанию 0.3R), на каждом
+   запуске смотрим последний ЗАКРЫТЫЙ часовой бар — если его закрытие
+   пробивает диапазон (минимум/максимум) предыдущих STRUCTURE_EXIT_
+   LOOKBACK_BARS баров (по умолчанию 10) против направления позиции —
+   это и есть объективный признак разворота, выходим немедленно (тем же
+   механизмом, что и give-back: подтягиваем SL к рынку). Найдено
+   бэктестом (backtest_reversal_exit.py, 60 тикеров/12 мес, 2026-11-28):
+   реальные сделки в среднем доходят до +0.77R и потом отдают почти всё
+   обратно (итоговое +0.24R/сделку на боевой логике) — слом структуры
+   забирает прибыль раньше разворота, +0.34R/сделку, устойчиво на обеих
+   половинах периода. См. STRATEGY.md п.20.
 """
 
 import logging
@@ -42,12 +58,13 @@ import math
 import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from tinkoff.invest import (
+    CandleInterval,
     Client,
     InstrumentIdType,
     InvestError,
@@ -228,6 +245,12 @@ def load_config():
         "giveback_enabled": os.environ.get("GIVEBACK_ENABLED", "0") == "1",
         "giveback_min_peak_r": _f("GIVEBACK_MIN_PEAK_R", 0.5),
         "giveback_frac": _f("GIVEBACK_FRAC", 0.5),
+        # Выход по слому структуры — см. п.5 докстринга модуля. Когда
+        # включён, полностью заменяет собой трейлинг и give-back выше
+        # (а не дополняет их).
+        "structure_exit_enabled": os.environ.get("STRUCTURE_EXIT_ENABLED", "0") == "1",
+        "structure_exit_activate_r": _f("STRUCTURE_EXIT_ACTIVATE_R", 0.3),
+        "structure_exit_lookback_bars": int(_f("STRUCTURE_EXIT_LOOKBACK_BARS", 10)),
     }
     return cfg
 
@@ -547,6 +570,49 @@ def compute_giveback_exit_price(
         return grid_price
 
 
+def check_structure_break(
+    client, uid: str, direction: str, lookback_bars: int,
+) -> Optional[Tuple[float, float, float]]:
+    """
+    Проверяем, пробивает ли последний ЗАКРЫТЫЙ часовой бар диапазон
+    предыдущих lookback_bars баров против направления позиции (см. п.5
+    докстринга модуля). Берём запас в днях с учётом того, что торговля
+    теперь идёт и в вечернюю сессию (crontab расширен до 23:00 МСК) —
+    двух календарных дней достаточно даже через выходные пятница-вечер.
+
+    Возвращает (breakout_close, ref_low, ref_high) если пробой есть,
+    иначе None. ref_low/ref_high — для лога (что именно было пробито).
+    """
+    now = datetime.now(timezone.utc)
+    try:
+        resp = client.market_data.get_candles(
+            instrument_id=uid,
+            from_=now - timedelta(days=4),
+            to=now,
+            interval=CandleInterval.CANDLE_INTERVAL_HOUR,
+        )
+    except Exception as e:
+        logger.warning("structure_exit: не удалось получить H1 свечи для uid=%s: %s", uid, e)
+        return None
+
+    completed = [c for c in resp.candles if c.is_complete]
+    if len(completed) < lookback_bars + 1:
+        return None
+
+    last_bar = completed[-1]
+    ref_bars = completed[-(lookback_bars + 1):-1]
+
+    ref_low = min(quotation_to_float(b.low) for b in ref_bars)
+    ref_high = max(quotation_to_float(b.high) for b in ref_bars)
+    last_close = quotation_to_float(last_bar.close)
+
+    if direction == "long" and last_close < ref_low:
+        return last_close, ref_low, ref_high
+    if direction == "short" and last_close > ref_high:
+        return last_close, ref_low, ref_high
+    return None
+
+
 def apply_new_sl(
     client,
     account_id: str,
@@ -844,6 +910,45 @@ def main():
                         "сохраняю на будущее.",
                         ticker, class_code, old_sl,
                     )
+
+            if cfg["structure_exit_enabled"] and initial_sl is not None:
+                # Полностью заменяет трейлинг и give-back ниже (см. п.5
+                # докстринга модуля) — SL не двигаем вовсе, кроме самого
+                # выхода по слому структуры.
+                risk_per_unit = (entry - initial_sl) if direction == "long" else (initial_sl - entry)
+                if risk_per_unit > 0:
+                    profit = (current - entry) if direction == "long" else (entry - current)
+                    current_r = profit / risk_per_unit
+                    peak_r = update_peak_r(uid, current_r)
+                    if peak_r >= cfg["structure_exit_activate_r"]:
+                        breakout = check_structure_break(
+                            client, uid, direction, cfg["structure_exit_lookback_bars"],
+                        )
+                        if breakout is not None:
+                            breakout_close, ref_low, ref_high = breakout
+                            exit_price = compute_giveback_exit_price(direction, current, old_sl, min_step)
+                            if exit_price is not None:
+                                logger.warning(
+                                    "🔻 Слом структуры: %s (%s) пик=%.2fR, последний закрытый H1=%.4f "
+                                    "пробил диапазон %d баров [%.4f; %.4f] — двигаю SL к рынку: %.4f",
+                                    ticker, class_code, peak_r, breakout_close,
+                                    cfg["structure_exit_lookback_bars"], ref_low, ref_high, exit_price,
+                                )
+                                apply_new_sl(
+                                    client=client, account_id=account_id, position_info=pos,
+                                    instr_info=info, current_price=current, sl_order=sl_order,
+                                    new_sl_price=exit_price, apply_changes=cfg["apply_changes"],
+                                    initial_sl=initial_sl, initial_sl_source=initial_sl_source,
+                                )
+                                _append_stop_event(
+                                    ticker=ticker, class_code=class_code, direction=direction, uid=uid,
+                                    stage="structure_exit", old_sl=old_sl, new_sl=exit_price, entry=entry,
+                                    initial_sl=initial_sl, initial_sl_source=initial_sl_source,
+                                    post_breakeven=(peak_r >= cfg["activate_r"]),
+                                )
+                                if cfg["apply_changes"]:
+                                    clear_peak_r(uid)
+                continue
 
             if cfg["giveback_enabled"] and initial_sl is not None:
                 risk_per_unit = (entry - initial_sl) if direction == "long" else (initial_sl - entry)
